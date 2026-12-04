@@ -1,27 +1,57 @@
 import SwiftUI
 import UIKit
 
+/// Lightweight view conforming to `UIInputViewAudioFeedback` attached inside the
+/// keyboard hierarchy so `UIDevice.current.playInputClick()` works without replacing
+/// UIKit's native iOS 26 Liquid Glass `UIInputView`.
+private final class AudioClickFeedbackView: UIView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+}
+
 @MainActor
 final class KeyboardViewController: UIInputViewController {
     private struct WholeTextSnapshot {
         let before: String
         let after: String
 
-        var text: String {
-            before + after
-        }
+        var text: String { before + after }
+    }
+
+    private struct UndoSnapshot {
+        let insertedText: String
+        let restoredText: String
+        let wasWholeText: Bool
     }
 
     private let state = KeyboardState()
     private var hostingController: UIHostingController<KeyboardRootView>?
     private var requestTask: Task<Void, Never>?
+    private var undoTimerTask: Task<Void, Never>?
     private var heightConstraint: NSLayoutConstraint?
     private var wholeTextSnapshot: WholeTextSnapshot?
+    private var lastUndoSnapshot: UndoSnapshot?
 
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        view.backgroundColor = KeyboardMetrics.keyboardBackground
+        // Transparent root view allows iOS 26's native Liquid Glass keyboard sheet
+        // to shine through seamlessly without legacy solid-rectangle borders.
+        view.backgroundColor = .clear
+        inputView?.allowsSelfSizing = true
+
+        let audioView = AudioClickFeedbackView(frame: .zero)
+        audioView.isUserInteractionEnabled = false
+        audioView.backgroundColor = .clear
+        audioView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(audioView)
+        NSLayoutConstraint.activate([
+            audioView.widthAnchor.constraint(equalToConstant: 1),
+            audioView.heightAnchor.constraint(equalToConstant: 1),
+            audioView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            audioView.topAnchor.constraint(equalTo: view.topAnchor)
+        ])
+
+        HapticFeedback.shared.attach(to: view)
 
         let root = KeyboardRootView(
             state: state,
@@ -29,13 +59,19 @@ final class KeyboardViewController: UIInputViewController {
                 self?.run(request)
             },
             onReplace: { [weak self] in
-                self?.replaceSelection()
+                self?.commitReviewedResult()
             },
             onCopy: { [weak self] in
                 self?.copyConversationResult()
             },
             onCancel: { [weak self] in
                 self?.cancelReview()
+            },
+            onUndo: { [weak self] in
+                self?.performUndo()
+            },
+            onRecover: { [weak self] recovery in
+                self?.performRecovery(recovery)
             },
             onToggleWholeText: { [weak self] in
                 self?.state.toggleWholeTextMode()
@@ -55,6 +91,9 @@ final class KeyboardViewController: UIInputViewController {
             onSendFollowUp: { [weak self] in
                 self?.sendFollowUp()
             },
+            onQuickRefine: { [weak self] instruction in
+                self?.runQuickRefinement(instruction)
+            },
             onCollapseFollowUp: { [weak self] in
                 self?.state.collapseFollowUpComposer()
                 self?.updateHeight()
@@ -62,11 +101,31 @@ final class KeyboardViewController: UIInputViewController {
             onSelectResponse: { [weak self] id in
                 self?.state.selectConversationResponse(id)
             },
+            onToggleChanges: { [weak self] in
+                guard let self else { return }
+                self.state.showChanges.toggle()
+                if self.state.showChanges {
+                    self.state.renderMarkdownPreview = false
+                }
+            },
+            onToggleMarkdownPreview: { [weak self] in
+                guard let self else { return }
+                self.state.renderMarkdownPreview.toggle()
+                if self.state.renderMarkdownPreview {
+                    self.state.showChanges = false
+                }
+            },
             onTogglePlainText: { [weak self] in
                 self?.state.plainTextPreviewEnabled.toggle()
             },
+            onSwitchRevision: { [weak self] delta in
+                self?.state.switchRevision(by: delta)
+            },
             onCursorMove: { [weak self] movement in
                 self?.moveCursor(movement)
+            },
+            onDeleteWord: { [weak self] in
+                self?.deleteWordBackward()
             },
             onKey: { [weak self] action in
                 self?.handle(action)
@@ -89,9 +148,10 @@ final class KeyboardViewController: UIInputViewController {
             host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        let height = view.heightAnchor.constraint(
-            equalToConstant: KeyboardMetrics.normalHeight
-        )
+        let metrics = KeyboardLayoutMetrics.current(for: view)
+        state.metrics = metrics
+
+        let height = view.heightAnchor.constraint(equalToConstant: metrics.normalHeight)
         height.priority = .defaultHigh
         height.isActive = true
         heightConstraint = height
@@ -105,98 +165,151 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
 
+        HapticFeedback.shared.attach(to: view)
         reloadConfiguration()
-        state.fullAccessEnabled = hasFullAccess
-        state.secureField = textDocumentProxy.isSecureTextEntry ?? false
-        state.needsInputModeSwitchKey = needsInputModeSwitchKey
-        state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
+        syncProxyState()
+        updateMetricsAndHeight()
+    }
 
-        updateHeight()
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateMetricsAndHeight()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-
-        state.secureField = textDocumentProxy.isSecureTextEntry ?? false
-        state.needsInputModeSwitchKey = needsInputModeSwitchKey
-        state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
-
-        if state.phase == .idle {
-            state.status = idleStatus
-        }
+        syncProxyState()
     }
 
-    private var idleStatus: String {
-        if state.secureField {
-            return "Actions are unavailable in password fields"
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        syncProxyState()
+    }
+
+    private func syncProxyState() {
+        state.fullAccessEnabled = hasFullAccess
+        state.secureField = textDocumentProxy.isSecureTextEntry ?? false
+        state.needsInputModeSwitchKey = needsInputModeSwitchKey
+        state.returnKeyKind = mappedReturnKeyKind(textDocumentProxy.returnKeyType)
+        state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
+
+        if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
+            state.selectionContext = SelectionContext(text: selected, isEditable: true)
+        } else {
+            state.selectionContext = nil
         }
 
-        if !state.fullAccessEnabled {
-            return "Enable Allow Full Access in iOS Settings"
-        }
+        updateHeight()
+    }
 
-        return "Select text, then choose an action"
+    private func mappedReturnKeyKind(_ type: UIReturnKeyType?) -> KeyboardReturnKeyKind {
+        switch type {
+        case .done: return .done
+        case .search, .google, .yahoo: return .search
+        case .send: return .send
+        case .go, .route, .join: return .go
+        case .next: return .next
+        default: return .defaultReturn
+        }
     }
 
     private func reloadConfiguration() {
         let store = SharedStore()
-
         state.settings = store.loadSettings()
         state.configureLanguages(state.settings.enabledKeyboardLanguages)
+        HapticFeedback.shared.configure(settings: state.settings)
 
-        state.actions =
-            BuiltInAction.allCases.map {
-                $0.request(settings: state.settings)
+        let builtIn = BuiltInAction.allCases.map { $0.request(settings: state.settings) }
+        let custom = store.loadActions()
+            .filter(\.enabled)
+            .map(\.request)
+        let combined = builtIn + custom
+
+        if let pinnedOrder = state.settings.pinnedQuickActionIDs, !pinnedOrder.isEmpty {
+            let lookup = Dictionary(uniqueKeysWithValues: combined.map { ($0.actionKey, $0) })
+            var ordered: [ActionRequest] = []
+            var seen = Set<String>()
+            for key in pinnedOrder {
+                if let match = lookup[key], seen.insert(key).inserted {
+                    ordered.append(match)
+                }
             }
-            + store.loadActions()
-                .filter(\.enabled)
-                .map(\.request)
+            for item in combined where seen.insert(item.actionKey).inserted {
+                ordered.append(item)
+            }
+            state.actions = ordered
+        } else {
+            state.actions = combined
+        }
+    }
 
-        state.status = idleStatus
+    private func updateMetricsAndHeight() {
+        let updated = KeyboardLayoutMetrics.current(for: view)
+        if updated != state.metrics {
+            state.metrics = updated
+        }
+        updateHeight()
     }
 
     private func updateHeight() {
+        let metrics = state.metrics
         let targetHeight: CGFloat
 
-        if state.isConversationActive {
-            targetHeight = state.aiComposerMode ?
-                KeyboardMetrics.conversationTypingHeight :
-                KeyboardMetrics.conversationHeight
-        } else {
-            switch state.phase {
-            case .idle, .done:
-                targetHeight = KeyboardMetrics.normalHeight
-
-            case .running:
-                targetHeight = KeyboardMetrics.normalHeight
-
-            case .review:
-                targetHeight = KeyboardMetrics.reviewHeight
-
-            case .error:
-                targetHeight = KeyboardMetrics.errorHeight
+        if state.phase == .review || state.isConversationActive {
+            if state.aiComposerMode {
+                targetHeight = metrics.conversationTypingHeight
+            } else if state.isConversationActive && state.conversationMessages.count > 1 {
+                targetHeight = metrics.conversationHeight
+            } else {
+                targetHeight = metrics.reviewHeight
             }
+        } else if state.showsStatusBanner {
+            targetHeight = metrics.normalWithBannerHeight
+        } else {
+            targetHeight = metrics.normalHeight
         }
 
-        guard heightConstraint?.constant != targetHeight else {
-            return
-        }
-
+        guard heightConstraint?.constant != targetHeight else { return }
         heightConstraint?.constant = targetHeight
-
         view.setNeedsLayout()
         view.layoutIfNeeded()
     }
 
+    // MARK: - Typing & Cursor
+
     private func moveCursor(_ movement: Int) {
-        guard movement != 0,
-              !state.aiComposerMode else {
+        guard movement != 0, !state.aiComposerMode else { return }
+        textDocumentProxy.adjustTextPosition(byCharacterOffset: movement)
+    }
+
+    private func deleteWordBackward() {
+        if state.aiComposerMode {
+            state.deleteAIInstructionWord()
             return
         }
 
-        textDocumentProxy.adjustTextPosition(
-            byCharacterOffset: movement
-        )
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        guard !before.isEmpty else {
+            textDocumentProxy.deleteBackward()
+            return
+        }
+
+        var count = 0
+        var chars = Array(before)
+        while let last = chars.last, last.isWhitespace {
+            chars.removeLast()
+            count += 1
+        }
+        while let last = chars.last, !last.isWhitespace {
+            chars.removeLast()
+            count += 1
+        }
+
+        let toDelete = max(1, count)
+        for _ in 0..<toDelete {
+            textDocumentProxy.deleteBackward()
+        }
+        state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
     }
 
     private func handle(_ action: KeyboardKeyAction) {
@@ -207,6 +320,7 @@ final class KeyboardViewController: UIInputViewController {
 
         switch action {
         case let .insert(text):
+            state.resetDoubleSpaceTimer()
             textDocumentProxy.insertText(text)
             state.consumeOneShotShift()
 
@@ -214,7 +328,9 @@ final class KeyboardViewController: UIInputViewController {
             state.toggleShift()
 
         case .delete:
+            state.resetDoubleSpaceTimer()
             textDocumentProxy.deleteBackward()
+            state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
 
         case .letters:
             state.showLetters()
@@ -226,13 +342,24 @@ final class KeyboardViewController: UIInputViewController {
             state.showSymbols()
 
         case .space:
-            textDocumentProxy.insertText(" ")
-            state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
+            if state.shouldConvertDoubleSpaceToPeriod(contextBefore: textDocumentProxy.documentContextBeforeInput) {
+                textDocumentProxy.deleteBackward()
+                textDocumentProxy.insertText(". ")
+                if state.language.supportsShift {
+                    state.shiftState = .shifted
+                }
+            } else {
+                textDocumentProxy.insertText(" ")
+                if state.page != .letters {
+                    state.showLetters()
+                }
+                state.suggestShift(for: textDocumentProxy.documentContextBeforeInput)
+            }
 
         case .returnKey:
+            state.resetDoubleSpaceTimer()
             textDocumentProxy.insertText("\n")
             state.showLetters()
-
             if state.language.supportsShift {
                 state.shiftState = .shifted
             }
@@ -260,10 +387,13 @@ final class KeyboardViewController: UIInputViewController {
 
         case .space:
             state.appendAIInstruction(" ")
+            if state.page != .letters {
+                state.showLetters()
+            }
             state.suggestShift(for: state.aiInstruction)
 
         case .returnKey:
-            if state.isConversationActive {
+            if state.phase == .review || state.isConversationActive {
                 sendFollowUp()
             } else {
                 generateAskResponse()
@@ -292,14 +422,18 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    // MARK: - Ask AI
+
     private func startAskComposer() {
         guard hasFullAccess else {
+            HapticFeedback.shared.notifyError()
             state.show(error: "Allow Full Access is required for AI requests.")
             updateHeight()
             return
         }
 
         guard textDocumentProxy.isSecureTextEntry != true else {
+            HapticFeedback.shared.notifyError()
             state.show(error: "Plyph is disabled in password fields.")
             updateHeight()
             return
@@ -307,61 +441,43 @@ final class KeyboardViewController: UIInputViewController {
 
         let selected = textDocumentProxy.selectedText?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
         let copied = UIPasteboard.general.string?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
         let availableFieldText =
             (textDocumentProxy.documentContextBeforeInput ?? "") +
             (textDocumentProxy.documentContextAfterInput ?? "")
 
         let context: String
-
         if !selected.isEmpty {
             context = selected
         } else if !copied.isEmpty {
             context = copied
-        } else if !availableFieldText
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty {
+        } else if !availableFieldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             context = availableFieldText
         } else {
-            state.show(
-                error: "No context found. Select editable text or copy the message first, then tap Ask."
-            )
-            updateHeight()
-            return
+            context = ""
         }
 
         requestTask?.cancel()
         clearPendingWholeText()
         state.beginAIComposer(context: context)
-        state.status = "Type what you want the AI to do"
         updateHeight()
     }
 
     private func cancelAskComposer() {
         state.cancelAIComposer()
-        state.status = idleStatus
         updateHeight()
     }
 
     private func generateAskResponse() {
         guard state.aiComposerMode else { return }
 
-        let instruction = state.aiInstruction
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let context = state.aiContext
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let instruction = state.aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let context = state.aiContext.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !instruction.isEmpty else { return }
-        guard !context.isEmpty else {
-            state.show(error: "The Ask context is empty.")
-            updateHeight()
-            return
-        }
-
         guard hasFullAccess else {
+            HapticFeedback.shared.notifyError()
             state.show(error: "Allow Full Access is required for AI requests.")
             updateHeight()
             return
@@ -372,16 +488,28 @@ final class KeyboardViewController: UIInputViewController {
 
         let settings = state.settings
         let request = ActionRequest(
+            actionKey: "builtin:ask",
             label: "Ask",
-            prompt: "Use the provided context and the user's instruction to produce the requested response. If the user is asking how to reply, write a natural reply in the appropriate language. Return only the text that should be inserted, unless the user explicitly asks for an explanation.",
+            systemImage: "questionmark.bubble",
+            prompt: AskPromptBuilder.systemPrompt,
             inputMode: .prompt,
-            plainTextOutput: true,
+            plainTextOutput: settings.prefersPlainText,
+            usePersonalPreferences: settings.isAskUsingPersonalPreferences,
+            outputBehavior: .preview,
             providerID: settings.runProviderID,
             model: settings.runModel,
             inputLimit: settings.runInputLimit,
             outputLimit: settings.runOutputLimit
         )
-        let input = "Context:\n\(context)\n\nInstruction:\n\(instruction)"
+
+        let input = context.isEmpty
+            ? instruction
+            : AskPromptBuilder.userMessage(context: context, instruction: instruction)
+        let badge = ProviderDirectory.formatBadge(
+            settings: settings,
+            providerOverride: request.providerID,
+            modelOverride: request.model
+        )
 
         state.aiComposerMode = false
         state.aiInsertResultMode = true
@@ -398,32 +526,42 @@ final class KeyboardViewController: UIInputViewController {
                     request: request,
                     settings: settings
                 )
-
                 try Task.checkCancellation()
 
+                let historyID = HistoryStore.shared.record(
+                    actionTitle: "Ask",
+                    actionIconName: "questionmark.bubble",
+                    providerBadge: badge,
+                    sourceSurface: "Keyboard",
+                    userPrompt: instruction,
+                    inputText: context.isEmpty ? nil : context,
+                    outputText: result,
+                    settings: settings
+                )
+                state.currentHistoryEntryID = historyID
+                HapticFeedback.shared.notifySuccess()
+
                 if settings.reviewBeforeKeyboardReplacement {
-                    if settings.isConversationalReviewEnabled {
-                        state.beginConversation(
-                            title: "Ask",
-                            sourceText: input,
-                            request: request,
-                            initialResult: result,
-                            insertsResult: true
-                        )
-                    } else {
-                        state.result = result
-                        state.aiInsertResultMode = true
-                        state.phase = .review
-                    }
-                    state.status = "Review generated answer"
+                    state.beginReviewResult(
+                        title: "Ask",
+                        icon: "questionmark.bubble",
+                        providerBadge: badge,
+                        sourceText: input,
+                        request: request,
+                        initialResult: result,
+                        insertsResult: true,
+                        outputBehavior: .preview,
+                        conversational: settings.isConversationalReviewEnabled
+                    )
                     updateHeight()
                 } else {
                     insertGeneratedAnswer(result)
                 }
             } catch is CancellationError {
-                state.reset(status: idleStatus)
+                state.reset()
                 updateHeight()
             } catch {
+                HapticFeedback.shared.notifyError()
                 state.aiInsertResultMode = false
                 state.show(error: error.localizedDescription)
                 updateHeight()
@@ -431,33 +569,36 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func insertGeneratedAnswer(_ result: String) {
-        textDocumentProxy.insertText(result)
-        state.aiInsertResultMode = false
-        state.phase = .done
-        state.status = "Answer inserted"
-        updateHeight()
+    // MARK: - Action Execution
 
-        Task {
-            try? await Task.sleep(for: .milliseconds(450))
-            state.reset(status: idleStatus)
-            updateHeight()
+    private func performRecovery(_ recovery: KeyboardState.RecoveryAction) {
+        guard let request = state.lastFailedRequest else { return }
+        switch recovery {
+        case .runOnWholeText:
+            state.wholeTextMode = true
+            state.errorMessage = ""
+            state.recoveryAction = nil
+            run(request)
+        case .runFromClipboard:
+            var clipboardRequest = request
+            clipboardRequest.readsClipboard = true
+            state.errorMessage = ""
+            state.recoveryAction = nil
+            run(clipboardRequest)
         }
     }
 
     private func run(_ request: ActionRequest) {
         guard hasFullAccess else {
-            state.show(
-                error: "Allow Full Access is required for provider requests and shared settings."
-            )
+            HapticFeedback.shared.notifyError()
+            state.show(error: "Allow Full Access is required for provider requests and shared settings.")
             updateHeight()
             return
         }
 
         guard textDocumentProxy.isSecureTextEntry != true else {
-            state.show(
-                error: "Plyph is disabled in password fields."
-            )
+            HapticFeedback.shared.notifyError()
+            state.show(error: "Plyph is disabled in password fields.")
             updateHeight()
             return
         }
@@ -467,31 +608,27 @@ final class KeyboardViewController: UIInputViewController {
 
         if request.readsClipboard,
            let selection = textDocumentProxy.selectedText,
-           !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             wholeTextSnapshot = nil
             state.wholeTextMode = false
             inputText = selection
             insertsResult = false
         } else if request.readsClipboard {
             let clipboardText = UIPasteboard.general.string ?? ""
-
-            guard !clipboardText
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty else {
+            guard !clipboardText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                HapticFeedback.shared.notifyError()
                 state.show(error: "Copy some text before running this action.")
                 updateHeight()
                 return
             }
-
             wholeTextSnapshot = nil
             inputText = clipboardText
             insertsResult = true
         } else if state.wholeTextMode {
-            if let selection = textDocumentProxy.selectedText,
-               !selection.isEmpty {
-                state.show(
-                    error: "Whole text mode works when no text is selected. Tap once in the field, then retry."
-                )
+            if let selection = textDocumentProxy.selectedText, !selection.isEmpty {
+                HapticFeedback.shared.notifyError()
+                state.show(error: "Whole text mode works when nothing is selected.")
                 updateHeight()
                 return
             }
@@ -501,10 +638,14 @@ final class KeyboardViewController: UIInputViewController {
                 after: textDocumentProxy.documentContextAfterInput ?? ""
             )
 
-            guard !snapshot.text
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty else {
-                state.show(error: "No text is available around the cursor.")
+            guard !snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                HapticFeedback.shared.notifyError()
+                let hasClipboard = !(UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                state.show(
+                    error: "No text around the cursor.",
+                    recovery: hasClipboard ? .runFromClipboard : nil,
+                    failedRequest: request
+                )
                 updateHeight()
                 return
             }
@@ -514,11 +655,18 @@ final class KeyboardViewController: UIInputViewController {
             insertsResult = false
         } else {
             guard let selection = textDocumentProxy.selectedText,
-                  !selection
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .isEmpty else {
+                  !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                HapticFeedback.shared.notifyError()
+                let fieldText = (textDocumentProxy.documentContextBeforeInput ?? "")
+                    + (textDocumentProxy.documentContextAfterInput ?? "")
+                let hasField = !fieldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasClipboard = !(UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let recovery: KeyboardState.RecoveryAction? = hasField ? .runOnWholeText : (hasClipboard ? .runFromClipboard : nil)
                 state.show(
-                    error: "Select text in the app first, or tap All to process the available text around the cursor."
+                    error: hasField ? "No text selected." : "Select text or copy something first.",
+                    recovery: recovery,
+                    failedRequest: request
                 )
                 updateHeight()
                 return
@@ -529,24 +677,35 @@ final class KeyboardViewController: UIInputViewController {
             insertsResult = false
         }
 
+        if request.outputBehavior == .openInAsk {
+            requestTask?.cancel()
+            clearPendingWholeText()
+            state.beginAIComposer(context: inputText)
+            updateHeight()
+            return
+        }
+
         requestTask?.cancel()
 
+        let settings = state.settings
+        let badge = ProviderDirectory.formatBadge(
+            settings: settings,
+            providerOverride: request.providerID,
+            modelOverride: request.model
+        )
+
         state.aiInsertResultMode = insertsResult
+        state.activeOutputBehavior = request.outputBehavior
         state.originalSelection = insertsResult ? "" : inputText
         state.result = ""
         state.errorMessage = ""
+        state.recoveryAction = nil
         state.phase = .running
-        if insertsResult {
-            state.status = "Running \(request.label) from clipboard…"
-        } else {
-            state.status = state.wholeTextMode ?
-                "Running \(request.label) on whole text…" :
-                "Running \(request.label)…"
-        }
+        state.status = insertsResult
+            ? "Running \(request.label) from clipboard…"
+            : (state.wholeTextMode ? "Running \(request.label) on all text…" : "Running \(request.label)…")
 
         updateHeight()
-
-        let settings = state.settings
 
         requestTask = Task {
             do {
@@ -555,45 +714,56 @@ final class KeyboardViewController: UIInputViewController {
                     request: request,
                     settings: settings
                 )
-
                 try Task.checkCancellation()
 
-                if settings.reviewBeforeKeyboardReplacement {
-                    if settings.isConversationalReviewEnabled {
-                        state.beginConversation(
-                            title: request.label,
-                            sourceText: inputText,
-                            request: request,
-                            initialResult: result,
-                            insertsResult: insertsResult
-                        )
-                    } else {
-                        state.result = result
-                        state.aiInsertResultMode = insertsResult
-                        state.phase = .review
-                    }
-                    if insertsResult {
-                        state.status = "Review before inserting"
-                    } else {
-                        state.status = state.wholeTextMode ?
-                            "Review whole text before replacing" :
-                            "Review before replacing"
-                    }
+                let historyID = HistoryStore.shared.record(
+                    actionTitle: request.label,
+                    actionIconName: request.systemImage ?? "sparkles",
+                    providerBadge: badge,
+                    sourceSurface: "Keyboard",
+                    inputText: inputText,
+                    outputText: result,
+                    settings: settings
+                )
+                state.currentHistoryEntryID = historyID
+                HapticFeedback.shared.notifySuccess()
 
+                if request.outputBehavior == .copyToClipboard {
+                    UIPasteboard.general.string = result
+                    clearPendingWholeText()
+                    showTransientConfirmation("Copied \(request.label) result")
+                    return
+                }
+
+                let shouldPreview = request.outputBehavior == .preview && settings.reviewBeforeKeyboardReplacement
+                if shouldPreview {
+                    state.beginReviewResult(
+                        title: request.label,
+                        icon: request.systemImage ?? "sparkles",
+                        providerBadge: badge,
+                        sourceText: inputText,
+                        request: request,
+                        initialResult: result,
+                        insertsResult: insertsResult,
+                        outputBehavior: request.outputBehavior,
+                        conversational: settings.isConversationalReviewEnabled
+                    )
                     updateHeight()
                 } else if insertsResult {
                     insertGeneratedAnswer(result)
                 } else {
                     try commit(
                         result: result,
-                        original: inputText
+                        original: inputText,
+                        behavior: request.outputBehavior
                     )
                 }
             } catch is CancellationError {
                 clearPendingWholeText()
-                state.reset(status: idleStatus)
+                state.reset()
                 updateHeight()
             } catch {
+                HapticFeedback.shared.notifyError()
                 clearPendingWholeText()
                 state.show(error: error.localizedDescription)
                 updateHeight()
@@ -601,10 +771,155 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func replaceSelection() {
-        let result = state.activeConversationResult
+    // MARK: - Refinements & Conversational Follow-Ups
 
-        guard !result.isEmpty else {
+    private func runQuickRefinement(_ instruction: String) {
+        guard state.phase == .review,
+              let request = state.conversationRequest
+        else { return }
+
+        guard hasFullAccess else {
+            state.conversationError = "Allow Full Access is required for follow-up requests."
+            return
+        }
+
+        requestTask?.cancel()
+        let currentResult = state.activeDisplayResult
+        let original = state.originalSelection.isEmpty ? state.conversationSourceText : state.originalSelection
+        let title = state.activeActionTitle
+        let settings = state.settings
+
+        state.phase = .running
+        state.status = "Refining…"
+        updateHeight()
+
+        requestTask = Task {
+            do {
+                let updated = try await AIClient().refine(
+                    originalText: original,
+                    originalRequestLabel: title,
+                    currentResult: currentResult,
+                    instruction: instruction,
+                    request: request,
+                    settings: settings
+                )
+                try Task.checkCancellation()
+                state.appendRefinedRevision(updated)
+                syncCurrentHistoryEntry()
+                HapticFeedback.shared.notifySuccess()
+                updateHeight()
+            } catch is CancellationError {
+                state.phase = .review
+                updateHeight()
+            } catch {
+                HapticFeedback.shared.notifyError()
+                state.phase = .review
+                state.conversationError = error.localizedDescription
+                updateHeight()
+            }
+        }
+    }
+
+    private func startFollowUpComposer() {
+        guard state.phase == .review else { return }
+        state.beginFollowUpComposer()
+        updateHeight()
+    }
+
+    private func sendFollowUp() {
+        guard state.phase == .review,
+              let request = state.conversationRequest
+        else { return }
+
+        guard hasFullAccess else {
+            state.conversationError = "Allow Full Access is required for follow-up requests."
+            return
+        }
+
+        guard let instruction = state.appendFollowUp() else { return }
+
+        requestTask?.cancel()
+        let settings = state.settings
+        let sourceText = state.conversationSourceText
+        let currentResult = state.activeDisplayResult
+        let isConversational = state.isConversationActive
+        let history = state.providerConversationHistory
+        let title = state.activeActionTitle
+
+        state.phase = .running
+        state.status = "Updating response…"
+        updateHeight()
+
+        requestTask = Task {
+            do {
+                let response: String
+                if isConversational {
+                    response = try await AIClient().continueConversation(
+                        sourceText: sourceText,
+                        history: history,
+                        request: request,
+                        settings: settings
+                    )
+                } else {
+                    response = try await AIClient().refine(
+                        originalText: state.originalSelection.isEmpty ? sourceText : state.originalSelection,
+                        originalRequestLabel: title,
+                        currentResult: currentResult,
+                        instruction: instruction,
+                        request: request,
+                        settings: settings
+                    )
+                }
+
+                try Task.checkCancellation()
+
+                if isConversational {
+                    state.appendConversationResponse(response)
+                } else {
+                    state.appendRefinedRevision(response)
+                }
+                syncCurrentHistoryEntry()
+                HapticFeedback.shared.notifySuccess()
+                updateHeight()
+            } catch is CancellationError {
+                state.phase = .review
+                updateHeight()
+            } catch {
+                HapticFeedback.shared.notifyError()
+                state.phase = .review
+                state.conversationError = error.localizedDescription
+                updateHeight()
+            }
+        }
+    }
+
+    private func syncCurrentHistoryEntry() {
+        guard let id = state.currentHistoryEntryID else { return }
+        let discussion = state.conversationMessages.map {
+            HistoryEntry.Message(
+                role: $0.role == .user ? "user" : "assistant",
+                content: $0.text
+            )
+        }
+        HistoryStore.shared.update(
+            id: id,
+            outputText: state.activeDisplayResult,
+            revisions: state.revisions,
+            discussion: discussion,
+            settings: state.settings
+        )
+    }
+
+    // MARK: - Commit, Copy & Undo
+
+    private func commitReviewedResult() {
+        let result = state.activeDisplayResult
+        guard !result.isEmpty else { return }
+
+        if state.activeOutputBehavior == .copyToClipboard {
+            UIPasteboard.general.string = result
+            HapticFeedback.shared.notifySuccess()
+            showTransientConfirmation("Copied result")
             return
         }
 
@@ -614,14 +929,19 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         let original = state.originalSelection
-        guard !original.isEmpty else { return }
+        guard !original.isEmpty else {
+            insertGeneratedAnswer(result)
+            return
+        }
 
         do {
             try commit(
                 result: result,
-                original: original
+                original: original,
+                behavior: state.activeOutputBehavior
             )
         } catch {
+            HapticFeedback.shared.notifyError()
             clearPendingWholeText()
             state.show(error: error.localizedDescription)
             updateHeight()
@@ -629,110 +949,117 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func copyConversationResult() {
-        let result = state.activeConversationResult
-
+        let result = state.activeDisplayResult
         guard !result.isEmpty else { return }
-
         UIPasteboard.general.string = result
-        state.status = "Copied selected response"
+        HapticFeedback.shared.notifySuccess()
+        state.status = "Copied"
     }
 
-    private func startFollowUpComposer() {
-        guard state.phase == .review,
-              state.isConversationActive else {
-            return
-        }
-
-        state.beginFollowUpComposer()
-        state.status = "Ask for changes"
+    private func insertGeneratedAnswer(_ result: String) {
+        textDocumentProxy.insertText(result)
+        registerUndo(insertedText: result, restoredText: "", wasWholeText: false, banner: "Inserted")
+        HapticFeedback.shared.notifySuccess()
+        state.reset()
         updateHeight()
-    }
-
-    private func sendFollowUp() {
-        guard state.isConversationActive,
-              state.phase == .review,
-              let request = state.conversationRequest,
-              !state.conversationSourceText.isEmpty else {
-            return
-        }
-
-        guard hasFullAccess else {
-            state.conversationError =
-                "Allow Full Access is required for follow-up requests."
-            return
-        }
-
-        guard state.appendFollowUp() != nil else { return }
-
-        requestTask?.cancel()
-
-        let sourceText = state.conversationSourceText
-        let history = state.providerConversationHistory
-        let settings = state.settings
-
-        state.phase = .running
-        state.status = "Updating response…"
-        updateHeight()
-
-        requestTask = Task {
-            do {
-                let response = try await AIClient().continueConversation(
-                    sourceText: sourceText,
-                    history: history,
-                    request: request,
-                    settings: settings
-                )
-
-                try Task.checkCancellation()
-
-                state.appendConversationResponse(response)
-                state.status = "Select a response or ask for changes"
-                updateHeight()
-            } catch is CancellationError {
-                if !state.conversationMessages.isEmpty {
-                    state.phase = .review
-                    state.status = "Follow-up cancelled"
-                }
-                updateHeight()
-            } catch {
-                state.phase = .review
-                state.conversationError = error.localizedDescription
-                state.status = "Could not update response"
-                updateHeight()
-            }
-        }
     }
 
     private func commit(
         result: String,
-        original: String
+        original: String,
+        behavior: ActionOutputBehavior
     ) throws {
+        let finalText: String
+        switch behavior {
+        case .insertBeforeSelection:
+            finalText = "\(result)\n\n\(original)"
+        case .insertAfterSelection:
+            finalText = "\(original)\n\n\(result)"
+        default:
+            finalText = result
+        }
+
+        let wasWholeText: Bool
         if let snapshot = wholeTextSnapshot {
-            try replaceWholeText(
-                result: result,
-                snapshot: snapshot
-            )
+            try replaceWholeText(result: finalText, snapshot: snapshot)
+            wasWholeText = true
         } else {
             guard textDocumentProxy.selectedText == original else {
                 throw KeyboardError.selectionChanged
             }
-
-            textDocumentProxy.insertText(result)
+            textDocumentProxy.insertText(finalText)
+            wasWholeText = false
         }
 
         clearPendingWholeText()
-        state.phase = .done
-        state.status = "Text replaced"
-
+        registerUndo(
+            insertedText: finalText,
+            restoredText: original,
+            wasWholeText: wasWholeText,
+            banner: behavior == .insertBeforeSelection || behavior == .insertAfterSelection ? "Inserted" : "Replaced"
+        )
+        HapticFeedback.shared.notifySuccess()
+        state.reset()
         updateHeight()
+    }
 
-        Task {
-            try? await Task.sleep(
-                for: .milliseconds(450)
-            )
+    private func registerUndo(insertedText: String, restoredText: String, wasWholeText: Bool, banner: String) {
+        lastUndoSnapshot = UndoSnapshot(
+            insertedText: insertedText,
+            restoredText: restoredText,
+            wasWholeText: wasWholeText
+        )
+        state.canUndoLastReplacement = true
+        state.undoBannerMessage = banner
 
-            state.reset(status: idleStatus)
+        undoTimerTask?.cancel()
+        undoTimerTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            clearUndo()
+        }
+    }
+
+    private func performUndo() {
+        guard let snapshot = lastUndoSnapshot else { return }
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        guard before.hasSuffix(snapshot.insertedText) else {
+            clearUndo()
+            state.show(error: "Cursor moved — undo is no longer available.")
             updateHeight()
+            return
+        }
+
+        for _ in snapshot.insertedText {
+            textDocumentProxy.deleteBackward()
+        }
+        if !snapshot.restoredText.isEmpty {
+            textDocumentProxy.insertText(snapshot.restoredText)
+        }
+        HapticFeedback.shared.notifyWarning()
+        clearUndo()
+        showTransientConfirmation("Undone")
+    }
+
+    private func clearUndo() {
+        undoTimerTask?.cancel()
+        undoTimerTask = nil
+        lastUndoSnapshot = nil
+        state.canUndoLastReplacement = false
+        state.undoBannerMessage = ""
+        updateHeight()
+    }
+
+    private func showTransientConfirmation(_ message: String) {
+        state.reset(status: message)
+        state.phase = .done
+        updateHeight()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            if state.phase == .done {
+                state.reset()
+                updateHeight()
+            }
         }
     }
 
@@ -748,14 +1075,13 @@ final class KeyboardViewController: UIInputViewController {
         let currentAfter = textDocumentProxy.documentContextAfterInput ?? ""
 
         guard currentBefore == snapshot.before,
-              currentAfter == snapshot.after else {
+              currentAfter == snapshot.after
+        else {
             throw KeyboardError.textChanged
         }
 
         if !snapshot.after.isEmpty {
-            textDocumentProxy.adjustTextPosition(
-                byCharacterOffset: snapshot.after.count
-            )
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: snapshot.after.count)
         }
 
         for _ in snapshot.text {
@@ -772,7 +1098,7 @@ final class KeyboardViewController: UIInputViewController {
     private func cancelReview() {
         requestTask?.cancel()
         clearPendingWholeText()
-        state.reset(status: idleStatus)
+        state.reset()
         updateHeight()
     }
 }

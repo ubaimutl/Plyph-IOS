@@ -12,11 +12,22 @@ enum KeychainStore {
 
     static func value(for provider: Provider) -> String {
         guard provider.supportsAPIKey else { return "" }
+        return value(forAccount: provider.id)
+    }
+
+    static func set(_ value: String, for provider: Provider) throws {
+        guard provider.supportsAPIKey else { return }
+        try set(value, forAccount: provider.id)
+    }
+
+    static func value(forAccount account: String) -> String {
+        let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccount.isEmpty else { return "" }
 
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.id,
+            kSecAttrAccount as String: trimmedAccount,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -38,13 +49,14 @@ enum KeychainStore {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
-    static func set(_ value: String, for provider: Provider) throws {
-        guard provider.supportsAPIKey else { return }
+    static func set(_ value: String, forAccount account: String) throws {
+        let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccount.isEmpty else { return }
 
         var base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.id
+            kSecAttrAccount as String: trimmedAccount
         ]
 
         if let accessGroup {
@@ -70,6 +82,23 @@ enum KeychainStore {
             throw KeychainError.storeFailed(status)
         }
     }
+
+    static func delete(account: String) {
+        let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccount.isEmpty else { return }
+
+        var base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: trimmedAccount
+        ]
+
+        if let accessGroup {
+            base[kSecAttrAccessGroup as String] = accessGroup
+        }
+
+        SecItemDelete(base as CFDictionary)
+    }
 }
 
 enum KeychainError: LocalizedError {
@@ -78,7 +107,7 @@ enum KeychainError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .storeFailed(let status):
-            return "Could not save the API key (Keychain error \(status))."
+            return "Could not save the credential (Keychain error \(status))."
         }
     }
 }

@@ -6,18 +6,25 @@ struct SharedStore {
 
     private static let settingsKey = "plyph.settings.v1"
     private static let actionsKey = "plyph.actions.v1"
+    private static let modelCacheKey = "plyph.modelCache.v1"
 
     private static let keychainService =
         "dev.ubai.Plyph.SharedData"
 
-    private let legacyDefaults: UserDefaults
+    private let sharedDefaults: UserDefaults
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     init() {
-        legacyDefaults =
+        sharedDefaults =
             UserDefaults(suiteName: Self.appGroup)
             ?? .standard
+    }
+
+    static var sharedContainerURL: URL? {
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroup
+        )
     }
 
     // MARK: - Settings
@@ -28,21 +35,22 @@ struct SharedStore {
                AppSettings.self,
                from: data
            ) {
-            return value
+            return migrateIfNeeded(value)
         }
 
-        if let data = legacyDefaults.data(
+        if let data = sharedDefaults.data(
             forKey: Self.settingsKey
         ),
         let value = try? decoder.decode(
             AppSettings.self,
             from: data
         ) {
+            let migrated = migrateIfNeeded(value)
             if !Self.isAppExtension {
-                save(settings: value)
+                save(settings: migrated)
             }
 
-            return value
+            return migrated
         }
 
         return AppSettings()
@@ -58,10 +66,39 @@ struct SharedStore {
             for: Self.settingsKey
         )
 
-        legacyDefaults.set(
+        sharedDefaults.set(
             data,
             forKey: Self.settingsKey
         )
+    }
+
+    private func migrateIfNeeded(_ settings: AppSettings) -> AppSettings {
+        var migrated = settings
+
+        // Automatically migrate a legacy single Custom OpenAI-Compatible URL
+        // into a named CustomProviderProfile so users keep their setup seamlessly.
+        let legacyURL = migrated.configuredCustomOpenAIBaseURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !legacyURL.isEmpty, migrated.savedCustomProviders.isEmpty {
+            let legacyModel = migrated.models[Provider.customOpenAI.id] ?? ""
+            let profileID = "custom:legacy-openai"
+            let profile = CustomProviderProfile(
+                id: profileID,
+                name: "Custom OpenAI-Compatible",
+                url: legacyURL,
+                model: legacyModel
+            )
+            migrated.savedCustomProviders = [profile]
+            let legacyKey = KeychainStore.value(forAccount: Provider.customOpenAI.id)
+            if !legacyKey.isEmpty, !Self.isAppExtension {
+                try? KeychainStore.set(legacyKey, forAccount: profileID)
+            }
+            if migrated.provider == .customOpenAI && (migrated.activeProviderID ?? "").isEmpty {
+                migrated.activeProviderID = profileID
+            }
+        }
+
+        return migrated
     }
 
     // MARK: - Custom Actions
@@ -75,7 +112,7 @@ struct SharedStore {
             return value
         }
 
-        if let data = legacyDefaults.data(
+        if let data = sharedDefaults.data(
             forKey: Self.actionsKey
         ),
         let value = try? decoder.decode(
@@ -102,10 +139,32 @@ struct SharedStore {
             for: Self.actionsKey
         )
 
-        legacyDefaults.set(
+        sharedDefaults.set(
             data,
             forKey: Self.actionsKey
         )
+    }
+
+    // MARK: - Cached Models (stored in App Group UserDefaults, not Keychain)
+
+    func cachedModels(for providerID: String) -> [ModelOption] {
+        guard let data = sharedDefaults.data(forKey: Self.modelCacheKey),
+              let cache = try? decoder.decode([String: [ModelOption]].self, from: data)
+        else { return [] }
+        return cache[providerID] ?? []
+    }
+
+    func saveCachedModels(_ models: [ModelOption], for providerID: String) {
+        var cache: [String: [ModelOption]] = [:]
+        if let data = sharedDefaults.data(forKey: Self.modelCacheKey),
+           let decoded = try? decoder.decode([String: [ModelOption]].self, from: data)
+        {
+            cache = decoded
+        }
+        cache[providerID] = models
+        if let encoded = try? encoder.encode(cache) {
+            sharedDefaults.set(encoded, forKey: Self.modelCacheKey)
+        }
     }
 
     // MARK: - Shared Keychain
